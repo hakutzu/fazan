@@ -1,0 +1,79 @@
+FAZAN BOT -- SETUP / INSTALL NOTES
+==================================
+Location: F:\claude\fazan\
+
+1) Create and activate a virtual environment
+   ----------------------------------------
+   Windows:
+       python -m venv venv
+       venv\Scripts\activate
+
+   Linux / macOS:
+       python -m venv venv
+       source venv/bin/activate
+
+2) Install dependencies
+   ---------------------
+       pip install -r requirements.txt
+
+   This installs:
+       python-telegram-bot==22.8
+       httpx==0.28.1
+       pytz==2026.3.post1
+       python-dotenv==1.2.2
+       pytest==9.1.1   (dev/test only)
+
+3) Configure the bot token
+   -----------------------
+   a) Copy the template:
+        Windows:        copy .env.example .env
+        Linux/macOS:    cp .env.example .env
+
+   b) Open .env and set your real token from @BotFather on Telegram:
+        TELEGRAM_BOT_TOKEN=123456:ABC-your-real-token-here
+
+   NEVER commit the real .env file -- it's already excluded via .gitignore.
+
+4) Set your Telegram group's chat ID
+   ---------------------------------
+   Open faz2.1.py and edit this line near the top:
+        ALLOWED_GROUP_IDS: List[int] = [-1002742652495]
+   Replace with your own group's chat ID (or a list of several).
+
+5) Run the bot
+   -----------
+       python faz2.1.py
+
+   The SQLite database (rankings.db) and its full schema (player_stats,
+   game_history, chat_config) are created automatically on first run.
+   If rankings.db already exists from an older version, init_db() migrates
+   it in place -- existing player stats are preserved, not wiped.
+
+   Logs go to both the console and a rotating file, fazan.log (created
+   automatically next to faz2.1.py, capped at ~2 MB with 3 backups) --
+   useful for checking what happened after an overnight crash.
+
+6) (Optional) Run the test suite
+   ------------------------------
+       python -m pytest test_faz2_1.py -v
+
+   64 tests, all self-contained -- no real network calls and no real
+   database is touched (everything uses temp files / mocks).
+
+--------------------------------------------------------------------
+KEEPING IT RUNNING IN THE BACKGROUND (Linux, e.g. the ThinkPad)
+--------------------------------------------------------------------
+   screen -S fazan
+   cd /path/to/fazan
+   source venv/bin/activate
+   python faz2.1.py
+   (detach with Ctrl+A then D)
+
+   Reattach any time with:
+       screen -r fazan
+
+   Check recent activity/errors without reattaching:
+       tail -f /path/to/fazan/fazan.log
+
+--------------------------------------------------------------------
+FULL COMMAND REFERENCE AND DESIGN NOTES: see README.md in this folder.
