@@ -17,6 +17,11 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
+> **Note:** `python-telegram-bot[job-queue]` (with the extra) is required, not optional --
+> the bot depends on `JobQueue` for every turn timer and countdown. Installing plain
+> `python-telegram-bot` leaves `application.job_queue` as `None` and `/fazan` crashes
+> immediately with `AttributeError: 'NoneType' object has no attribute 'run_once'`.
+
 1. Copy `.env.example` to `.env` and fill in your real bot token from [@BotFather](https://t.me/BotFather):
    ```bash
    cp .env.example .env
@@ -82,6 +87,18 @@ calls are mocked/monkeypatched) — safe to run anytime.
   `game_history`/`chat_config` tables existed) in place, without touching existing rows.
 - Logs go to both stdout and a rotating file, `fazan.log` (capped at ~2 MB, 3 backups kept),
   so a crash overnight is still debuggable after the console/screen session's scrollback is gone.
+
+### Running it persistently (Linux)
+`fazan_watchdog.sh` starts the bot in a detached `screen` session and is a no-op if it's
+already running. Wire it into cron for auto-start-on-boot and auto-restart-on-crash (same
+screen+cron pattern as this account's other bots -- no systemd):
+```
+crontab -e
+# add:
+@reboot /home/haku/fazan/fazan_watchdog.sh
+* * * * * /home/haku/fazan/fazan_watchdog.sh
+```
+See `SETUP.txt` for the full walkthrough.
 
 ### Known limitation
 Active games live in memory only (`GameManager`) -- if the bot process restarts mid-game

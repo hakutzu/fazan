@@ -17,11 +17,21 @@ Location: F:\claude\fazan\
        pip install -r requirements.txt
 
    This installs:
-       python-telegram-bot==22.8
+       python-telegram-bot[job-queue]==22.8
        httpx==0.28.1
        pytz==2026.3.post1
        python-dotenv==1.2.2
        pytest==9.1.1   (dev/test only)
+
+   IMPORTANT: the [job-queue] part is required, not optional. The bot uses
+   JobQueue (APScheduler) for every turn timer, the countdown edits, and the
+   lobby timeout. If you ever install python-telegram-bot WITHOUT that extra
+   (e.g. `pip install python-telegram-bot` on its own, or an old lockfile),
+   application.job_queue is silently None and the bot crashes the instant
+   someone runs /fazan:
+       AttributeError: 'NoneType' object has no attribute 'run_once'
+   Fix: pip install --upgrade "python-telegram-bot[job-queue]==22.8"
+   (add --user if you're not using a venv)
 
 3) Configure the bot token
    -----------------------
@@ -63,10 +73,10 @@ Location: F:\claude\fazan\
 --------------------------------------------------------------------
 KEEPING IT RUNNING IN THE BACKGROUND (Linux, e.g. the ThinkPad)
 --------------------------------------------------------------------
+Manual, one-off run:
    screen -S fazan
    cd /path/to/fazan
-   source venv/bin/activate
-   python faz2.1.py
+   python3 faz2.1.py
    (detach with Ctrl+A then D)
 
    Reattach any time with:
@@ -74,6 +84,20 @@ KEEPING IT RUNNING IN THE BACKGROUND (Linux, e.g. the ThinkPad)
 
    Check recent activity/errors without reattaching:
        tail -f /path/to/fazan/fazan.log
+
+Auto-start + auto-restart-on-crash (recommended -- same pattern as the
+other bots, screen + cron, not systemd):
+
+   1) chmod +x fazan_watchdog.sh
+   2) Edit PROJECT_DIR at the top of fazan_watchdog.sh if the repo isn't
+      at /home/haku/fazan
+   3) crontab -e   and add these two lines:
+        @reboot /home/haku/fazan/fazan_watchdog.sh
+        * * * * * /home/haku/fazan/fazan_watchdog.sh
+
+   The watchdog is a fast no-op if the "fazan" screen session is already
+   alive; if it's not (crash, reboot), it starts a fresh one within a
+   minute. Its own log: /home/haku/fazan/watchdog.log
 
 --------------------------------------------------------------------
 FULL COMMAND REFERENCE AND DESIGN NOTES: see README.md in this folder.

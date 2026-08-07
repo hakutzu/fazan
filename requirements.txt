@@ -1,4 +1,7 @@
-python-telegram-bot==22.8
+# [job-queue] is required, not optional -- the bot depends on JobQueue (APScheduler) for
+# every turn timer, the countdown edits, and the lobby timeout. Without this extra,
+# application.job_queue is silently None and /fazan crashes on first use.
+python-telegram-bot[job-queue]==22.8
 httpx==0.28.1
 pytz==2026.3.post1
 python-dotenv==1.2.2
