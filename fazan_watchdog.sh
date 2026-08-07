@@ -13,8 +13,18 @@ PROJECT_DIR="/home/haku/fazan"
 SCREEN_NAME="fazan"
 SCRIPT="faz2.1.py"
 LOG_FILE="$PROJECT_DIR/watchdog.log"
+LOCK_FILE="$PROJECT_DIR/.watchdog.lock"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"; }
+
+# Guard against overlapping cron invocations. Observed in practice: two ticks
+# fired within the same second, both saw "not running" (since neither's
+# freshly-started process was visible to pgrep yet), and both launched a
+# fresh bot instance -- which would cause a Telegram 409 Conflict from two
+# simultaneous pollers. flock makes a second overlapping invocation exit
+# immediately instead of racing; the lock releases automatically on exit.
+exec 200>"$LOCK_FILE"
+flock -n 200 || exit 0
 
 # Check the ACTUAL process, not screen's session list. `screen -list` (and even
 # `screen -wipe`, which is supposed to prune these) can keep showing a stale

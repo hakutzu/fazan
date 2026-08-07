@@ -9,6 +9,7 @@
 *.log
 *.log.*
 watchdog.log
+.watchdog.lock
 
 # Python
 __pycache__/
