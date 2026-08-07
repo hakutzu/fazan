@@ -161,32 +161,51 @@ class WordValidator:
                 self.invalid_cache.add(word)
         return is_valid, corrected_word
 
-    async def _check_api(self, word: str) -> Tuple[bool, Optional[str]]:
-        try:
-            response = await self.client.get(f"https://dexonline.ro/definitie/{word}/json")
-            response.raise_for_status()
-            data = response.json()
-            if data.get("definitions"):
-                logger.info(f"Validated '{word}' as a real word via API.")
-                return True, word
-            if data.get("fullTextSearch") and data["fullTextSearch"].get("results"):
-                suggestion = data["fullTextSearch"]["results"][0].get("word")
-                if suggestion:
-                    logger.info(f"Found suggestion '{suggestion}' for '{word}'. Validating suggestion...")
-                    suggestion_response = await self.client.get(f"https://dexonline.ro/definitie/{suggestion}/json")
-                    suggestion_response.raise_for_status()
-                    suggestion_data = suggestion_response.json()
-                    if suggestion_data.get("definitions"):
-                        logger.info(f"Suggestion '{suggestion}' is valid. Accepting it in place of '{word}'.")
-                        return True, suggestion
-            logger.info(f"Validated '{word}' as NOT a real word via API.")
-            return False, None
-        except httpx.TimeoutException:
-            logger.error(f"Timeout checking word '{word}' - assuming invalid")
-            return False, None
-        except Exception as e:
-            logger.error(f"Error checking word '{word}': {e}")
-            return False, None
+    async def _check_api(self, word: str, max_attempts: int = 2, retry_delay: float = 1.5) -> Tuple[bool, Optional[str]]:
+        """Look up `word` against dexonline.ro.
+
+        Retries once (after a short delay) on a transient network failure --
+        httpx.TransportError covers timeouts, dropped connections, DNS hiccups, etc. -- so a
+        genuinely correct word doesn't get wrongly rejected by a one-off network blip mid-game.
+        A definitive "not a word" answer (a normal response with no definitions) is NOT
+        retried -- that's dexonline's real answer, not a failure, and retrying it would just
+        be a wasted round-trip. An HTTP error status (raise_for_status()) also isn't retried
+        here -- that's not a TransportError, and blindly retrying a 4xx wouldn't change it.
+        """
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await self.client.get(f"https://dexonline.ro/definitie/{word}/json")
+                response.raise_for_status()
+                data = response.json()
+                if data.get("definitions"):
+                    logger.info(f"Validated '{word}' as a real word via API.")
+                    return True, word
+                if data.get("fullTextSearch") and data["fullTextSearch"].get("results"):
+                    suggestion = data["fullTextSearch"]["results"][0].get("word")
+                    if suggestion:
+                        logger.info(f"Found suggestion '{suggestion}' for '{word}'. Validating suggestion...")
+                        suggestion_response = await self.client.get(f"https://dexonline.ro/definitie/{suggestion}/json")
+                        suggestion_response.raise_for_status()
+                        suggestion_data = suggestion_response.json()
+                        if suggestion_data.get("definitions"):
+                            logger.info(f"Suggestion '{suggestion}' is valid. Accepting it in place of '{word}'.")
+                            return True, suggestion
+                logger.info(f"Validated '{word}' as NOT a real word via API.")
+                return False, None  # a real, definitive answer -- don't retry this
+            except httpx.TransportError as e:
+                if attempt < max_attempts:
+                    logger.warning(
+                        f"Network error checking word '{word}' (attempt {attempt}/{max_attempts}): {e} "
+                        f"-- retrying in {retry_delay}s"
+                    )
+                    await asyncio.sleep(retry_delay)
+                    continue
+                logger.error(f"Network error checking word '{word}' after {max_attempts} attempts - assuming invalid: {e}")
+                return False, None
+            except Exception as e:
+                logger.error(f"Error checking word '{word}': {e}")
+                return False, None
+        return False, None  # unreachable in practice, keeps type checkers happy
 
     async def aclose(self):
         await self.client.aclose()

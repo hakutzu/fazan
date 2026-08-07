@@ -924,5 +924,116 @@ def test_cancel_command_sends_confirmation_on_success():
     assert "anulat" in context.bot.send_message.call_args.args[1]
 
 
+# ---------------------------------------------------------- Round 4: dexonline retry-on-timeout
+
+def test_check_api_retries_once_on_transient_timeout_then_succeeds():
+    """A one-off network blip shouldn't wrongly reject a genuinely valid word."""
+    import httpx as _httpx
+    validator = faz.WordValidator()
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, data):
+            self._data = data
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return self._data
+
+    async def flaky_get(url):
+        calls.append(url)
+        if len(calls) == 1:
+            raise _httpx.TimeoutException("simulated timeout")
+        return FakeResponse({"definitions": ["some definition"]})
+
+    validator.client.get = flaky_get
+    result = run(validator._check_api("masa", retry_delay=0.01))
+
+    assert result == (True, "masa")
+    assert len(calls) == 2, "should have retried exactly once after the timeout"
+
+
+def test_check_api_gives_up_after_exhausting_retries():
+    import httpx as _httpx
+    validator = faz.WordValidator()
+    calls = []
+
+    async def always_times_out(url):
+        calls.append(url)
+        raise _httpx.TimeoutException("simulated timeout")
+
+    validator.client.get = always_times_out
+    result = run(validator._check_api("necunoscut", max_attempts=3, retry_delay=0.01))
+
+    assert result == (False, None)
+    assert len(calls) == 3, "should have tried exactly max_attempts times, no more"
+
+
+def test_check_api_does_not_retry_a_genuine_not_found_answer():
+    """A real 'this word doesn't exist' response is dexonline's actual answer -- retrying
+    it would be pointless and just slow down every rejected word."""
+    validator = faz.WordValidator()
+    calls = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"definitions": [], "fullTextSearch": {"results": []}}
+
+    async def fake_get(url):
+        calls.append(url)
+        return FakeResponse()
+
+    validator.client.get = fake_get
+    result = run(validator._check_api("nuexistacuvantulasta", retry_delay=0.01))
+
+    assert result == (False, None)
+    assert len(calls) == 1, "a definitive not-found answer must not be retried"
+
+
+def test_check_api_does_not_retry_a_non_transport_error():
+    """A non-network error (e.g. a bug, a malformed response) shouldn't be retried --
+    only genuine transport-level issues (timeouts, dropped connections) are."""
+    validator = faz.WordValidator()
+    calls = []
+
+    async def broken_get(url):
+        calls.append(url)
+        raise ValueError("something unrelated to the network broke")
+
+    validator.client.get = broken_get
+    result = run(validator._check_api("cuvant", retry_delay=0.01))
+
+    assert result == (False, None)
+    assert len(calls) == 1, "non-transport errors must not trigger a retry"
+
+
+def test_check_api_retries_on_connect_error_too_not_just_timeout():
+    """httpx.ConnectError is also a TransportError -- confirms the retry isn't narrowly
+    scoped to only TimeoutException."""
+    import httpx as _httpx
+    validator = faz.WordValidator()
+    calls = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"definitions": ["x"]}
+
+    async def flaky_connect(url):
+        calls.append(url)
+        if len(calls) == 1:
+            raise _httpx.ConnectError("simulated connection drop")
+        return FakeResponse()
+
+    validator.client.get = flaky_connect
+    result = run(validator._check_api("cuvant", retry_delay=0.01))
+
+    assert result == (True, "cuvant")
+    assert len(calls) == 2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
