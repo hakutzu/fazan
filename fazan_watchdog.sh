@@ -16,21 +16,29 @@ LOG_FILE="$PROJECT_DIR/watchdog.log"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"; }
 
-# screen -list prints lines like "12345.fazan\t(Detached)" — matching
-# ".fazan<whitespace>" avoids a false match on e.g. a "fazan2" session.
-if screen -list 2>/dev/null | grep -q "\.${SCREEN_NAME}[[:space:]]"; then
+# Check the ACTUAL process, not screen's session list. `screen -list` (and even
+# `screen -wipe`, which is supposed to prune these) can keep showing a stale
+# "(Remote or dead)" entry for a session whose process has genuinely exited --
+# observed in practice on this box -- which would fool a screen-list-based
+# check into thinking the bot is still running when it isn't.
+if pgrep -f "python3? ${SCRIPT}" > /dev/null 2>&1; then
     exit 0  # already running, nothing to do
 fi
 
 log "Not running — starting ${SCRIPT} in screen session '${SCREEN_NAME}'"
+
+# Clear out any stale same-named screen session first, so `-dmS` below can
+# create a fresh one cleanly instead of colliding with a dead leftover.
+screen -wipe > /dev/null 2>&1
+screen -S "$SCREEN_NAME" -X quit > /dev/null 2>&1
 
 cd "$PROJECT_DIR" || { log "ERROR: could not cd to $PROJECT_DIR — check PROJECT_DIR at the top of this script"; exit 1; }
 
 screen -dmS "$SCREEN_NAME" python3 "$SCRIPT"
 sleep 2
 
-if screen -list 2>/dev/null | grep -q "\.${SCREEN_NAME}[[:space:]]"; then
+if pgrep -f "python3? ${SCRIPT}" > /dev/null 2>&1; then
     log "Started successfully"
 else
-    log "ERROR: screen session did not come up — check that 'screen' and python3 are installed, and that $SCRIPT runs cleanly from $PROJECT_DIR"
+    log "ERROR: process did not come up — check that 'screen' and python3 are installed, and that $SCRIPT runs cleanly from $PROJECT_DIR"
 fi
