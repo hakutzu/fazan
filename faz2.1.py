@@ -42,6 +42,14 @@ ALLOWED_GROUP_IDS: List[int] = [-1002742652495] # Replace with your group chat I
 TURN_TIMER_SECONDS: int = 120  # 2 minutes
 LOBBY_TIMEOUT_MINUTES: int = 10
 WINS_PER_GAME = 1
+
+# /setconfig bounds. Only a lower bound (> 0) was enforced before -- an admin fat-fingering
+# (or a prank) "/setconfig turntimer 999999" was accepted outright and would leave a chat's
+# games effectively frozen (a 999999s turn timer) until someone noticed and fixed it.
+MIN_TURN_TIMER_SECONDS = 10
+MAX_TURN_TIMER_SECONDS = 600  # 10 minutes
+MIN_LOBBY_TIMEOUT_MINUTES = 1
+MAX_LOBBY_TIMEOUT_MINUTES = 60
 ROMANIA_TZ = pytz.timezone('Europe/Bucharest')
 
 # Romanian language specific rules
@@ -511,7 +519,16 @@ def escape_markdown(text: str) -> str:
     # NOTE: '<' isn't actually a reserved MarkdownV2 character (unlike '>', which is,
     # for blockquotes) -- it was included here by mistake. Escaping a non-reserved
     # character risks Telegram rejecting the message ("can't parse entities"), so drop it.
-    escape_chars = r'_*[]()~`>#+-=|{}.!'
+    #
+    # '\' itself must be escaped too, even though Telegram's reserved-character list
+    # doesn't spell it out explicitly -- it's the escape character, so a literal backslash
+    # left bare (e.g. in a player's display name) would either swallow whatever character
+    # follows it or risk a parse error. Escaping it here also means every backslash that
+    # survives into the final text is part of an intentional \X pair, which is what makes
+    # _strip_markdown_escapes()'s "just remove every backslash" plain-text fallback safe --
+    # without this, a literal backslash in a name would sail through unescaped and then get
+    # silently deleted by that fallback instead of shown.
+    escape_chars = r'\_*[]()~`>#+-=|{}.!'
     return ''.join(f'\\{char}' if char in escape_chars else char for char in text)
 
 def _strip_markdown_escapes(text: str) -> str:
@@ -734,16 +751,16 @@ async def handle_game_win(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         try:
             winner = await context.bot.get_chat_member(chat_id, winner_id)
             winner_name = winner.user.full_name
-            log_win(chat_id, winner_id, winner_name)
-            log_game_history(chat_id, winner_id, winner_name, game.longest_word, len(game.longest_word))
+            await asyncio.to_thread(log_win, chat_id, winner_id, winner_name)
+            await asyncio.to_thread(log_game_history, chat_id, winner_id, winner_name, game.longest_word, len(game.longest_word))
             message_text = f"🏆 Joc terminat\\! 🏆\nCâștigătorul este {escape_markdown(winner_name)}\\! Felicitări\\!"
             await safe_send_message(context, chat_id, message_text, parse_mode=ParseMode.MARKDOWN_V2)
         except Exception as e:
             logger.error(f"Error getting winner info: {e}")
-            log_game_history(chat_id, None, None, game.longest_word, len(game.longest_word))
+            await asyncio.to_thread(log_game_history, chat_id, None, None, game.longest_word, len(game.longest_word))
             await safe_send_message(context, chat_id, "🏆 Joc terminat! 🏆")
     else:
-        log_game_history(chat_id, None, None, game.longest_word, len(game.longest_word))
+        await asyncio.to_thread(log_game_history, chat_id, None, None, game.longest_word, len(game.longest_word))
         await safe_send_message(context, chat_id, "Jocul s-a terminat fără niciun câștigător.")
 
     await game_manager.end_game(chat_id)
@@ -826,7 +843,7 @@ async def _join_lobby(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id:
         return "Ești deja în joc."
 
     game.players.append({'id': user_id, 'name': user_name})
-    log_game_played(chat_id, user_id, user_name)
+    await asyncio.to_thread(log_game_played, chat_id, user_id, user_name)
 
     if len(game.players) >= 2 and not game.timer_scheduled:
         game.timer_scheduled = True
@@ -864,7 +881,17 @@ async def _leave_lobby(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id
         game.timer_scheduled = False
         cancel_jobs_with_prefix(context, f"start_game_{chat_id}")
 
-    await safe_send_message(context, chat_id, f"👋 *{escape_markdown(user_name)}* a părăsit lobby\\-ul\\.", parse_mode=ParseMode.MARKDOWN_V2)
+    # If the host leaves but others remain, hand off host_id to the next player. Otherwise
+    # host_id keeps pointing at someone no longer in game.players: /cancel checks
+    # user_id != game.host_id, so it becomes permanently unusable (nobody left can match),
+    # and info_command's next(...) lookup for the host's name has no default -- it would
+    # raise StopIteration and crash /info outright.
+    new_host_note = ""
+    if user_id == game.host_id:
+        game.host_id = game.players[0]['id']
+        new_host_note = f" {escape_markdown(game.players[0]['name'])} este noul organizator\\."
+
+    await safe_send_message(context, chat_id, f"👋 *{escape_markdown(user_name)}* a părăsit lobby\\-ul\\.{new_host_note}", parse_mode=ParseMode.MARKDOWN_V2)
     return None
 
 async def _pass_turn(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int, user_name: str) -> Optional[str]:
@@ -956,7 +983,7 @@ async def fazan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         await game_manager.create_lobby(chat_id, user.id, user.full_name)
-        log_game_played(chat_id, user.id, user.full_name)
+        await asyncio.to_thread(log_game_played, chat_id, user.id, user.full_name)
 
         lobby_timeout_minutes = get_lobby_timeout_minutes(context, chat_id)
         context.job_queue.run_once(
@@ -1052,6 +1079,8 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     word_validator: WordValidator = context.bot_data["word_validator"]
     lock = await game_manager.get_lock(chat_id)
 
+    word = text.lower()
+
     async with lock:
         game = await game_manager.get_game(chat_id)
         if not game or game.is_lobby:
@@ -1060,31 +1089,44 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         if game.get_current_player_id() != user_id:
             return
 
-        word = text.lower()
-
         required_prefix = game.get_required_prefix()
         if required_prefix and not word.startswith(required_prefix):
             note = f"❌ Cuvântul trebuie să înceapă cu `{required_prefix.upper()}`\\!"
             await handle_penalty(context, chat_id, user_id, prefix_note=note)
             return
 
-        is_valid, corrected_word = await word_validator.is_valid(word)
-        if not is_valid:
-            await safe_send_message(
-                context,
-                chat_id,
-                f"❌ '{escape_markdown(word)}' nu este un cuvânt valid\\!",
-                parse_mode=ParseMode.MARKDOWN_V2
-            )
-            # FIX: Do not penalize for an invalid word.
+    # The dexonline lookup can take 1-5s. Deliberately done OUTSIDE the lock -- holding a
+    # per-chat lock for that long would freeze every other action in this chat (the turn
+    # timer's callbacks, /info, /pas, another player's message) until it returns. Only the
+    # actual game-state mutation below (fast, no I/O) needs the lock.
+    is_valid, corrected_word = await word_validator.is_valid(word)
+    if not is_valid:
+        await safe_send_message(
+            context,
+            chat_id,
+            f"❌ '{escape_markdown(word)}' nu este un cuvânt valid\\!",
+            parse_mode=ParseMode.MARKDOWN_V2
+        )
+        # FIX: Do not penalize for an invalid word.
+        return
+
+    # Checked against the API-corrected spelling, not the raw input: used_words is
+    # populated with final_word below, and dexonline autocorrection means a second
+    # player retyping the same raw text (e.g. "masa") that the API corrects to the
+    # same already-used word (e.g. "masă") must be caught as a duplicate too --
+    # checking raw `word` here let that slip through.
+    final_word = corrected_word if corrected_word else word
+
+    async with lock:
+        # Re-fetch and re-verify turn ownership: the game may have moved on while we were
+        # waiting on the API above (a timeout fired, the player got /kicked, the game was
+        # /stopgame'd, ...). No need to re-check required_prefix separately -- last_word
+        # (and so get_required_prefix()) only ever changes together with whoever's turn it
+        # is, so if get_current_player_id() is still user_id, the prefix hasn't moved either.
+        game = await game_manager.get_game(chat_id)
+        if not game or game.is_lobby or game.get_current_player_id() != user_id:
             return
 
-        # Checked against the API-corrected spelling, not the raw input: used_words is
-        # populated with final_word below, and dexonline autocorrection means a second
-        # player retyping the same raw text (e.g. "masa") that the API corrects to the
-        # same already-used word (e.g. "masă") must be caught as a duplicate too --
-        # checking raw `word` here let that slip through.
-        final_word = corrected_word if corrected_word else word
         if final_word in game.used_words:
             note = f"❌ Cuvântul '{escape_markdown(final_word)}' a fost deja folosit\\!"
             await handle_penalty(context, chat_id, user_id, prefix_note=note)
@@ -1106,7 +1148,7 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             game.used_words.add(final_word)
             game.last_word = final_word
             game.record_word(final_word)
-            update_longest_word(chat_id, user_id, update.effective_user.full_name, final_word)
+            await asyncio.to_thread(update_longest_word, chat_id, user_id, update.effective_user.full_name, final_word)
 
             note = (
                 f"✅ '{escape_markdown(final_word)}' \\- Cuvânt acceptat\\!\n"
@@ -1122,7 +1164,7 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         game.used_words.add(final_word)
         game.last_word = final_word
         game.record_word(final_word)
-        update_longest_word(chat_id, user_id, update.effective_user.full_name, final_word)
+        await asyncio.to_thread(update_longest_word, chat_id, user_id, update.effective_user.full_name, final_word)
 
         game.next_turn()
         # merged into the same message as the next turn's announcement, instead of sending
@@ -1155,7 +1197,11 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         player_list = []
         for p in game.players:
             if p['id'] in game.eliminated_players:
-                player_list.append(f"~~{escape_markdown(p['name'])}~~")
+                # MarkdownV2 strikethrough is a SINGLE tilde on each side (~text~), not
+                # GitHub-style ~~text~~ -- doubling it opens and immediately closes two
+                # empty strikethrough spans instead of wrapping the name, so eliminated
+                # players' names weren't actually rendering struck-through at all.
+                player_list.append(f"~{escape_markdown(p['name'])}~")
             else:
                 penalty = game.penalties.get(p['id'], "")
                 if penalty:
@@ -1187,8 +1233,8 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_name = update.effective_user.full_name
 
-    stats = get_player_stats(user_id, chat_id)
-    streak = get_current_win_streak(chat_id, user_id)
+    stats = await asyncio.to_thread(get_player_stats, user_id, chat_id)
+    streak = await asyncio.to_thread(get_current_win_streak, chat_id, user_id)
     longest_display = (
         f"`{escape_markdown(stats['longest_word'])}` \\({stats['longest_word_length']} litere\\)"
         if stats["longest_word"] else "niciunul încă"
@@ -1211,7 +1257,7 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     chat_id = update.effective_chat.id
-    top_players = get_top_players_by_wins(chat_id, 10)
+    top_players = await asyncio.to_thread(get_top_players_by_wins, chat_id, 10)
 
     if not top_players:
         await update.message.reply_text("Nu există încă statistici pentru acest chat.")
@@ -1231,7 +1277,7 @@ async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     chat_id = update.effective_chat.id
-    recent = get_recent_games(chat_id, 5)
+    recent = await asyncio.to_thread(get_recent_games, chat_id, 5)
     if not recent:
         await update.message.reply_text("Nu există încă niciun joc încheiat în acest chat.")
         return
@@ -1293,7 +1339,7 @@ async def reset_scores_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("Nu pot verifica permisiunile tale.")
         return
 
-    reset_all_scores(chat_id)
+    await asyncio.to_thread(reset_all_scores, chat_id)
     await update.message.reply_text("🔄 Toate statisticile au fost resetate pentru acest chat.")
 
 async def set_config_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1331,14 +1377,25 @@ async def set_config_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("Valoarea trebuie să fie un număr întreg pozitiv.")
         return
 
+    # Bounds check, per key -- an unbounded value (e.g. "turntimer 999999") used to be
+    # accepted outright and would leave a chat's games effectively frozen until someone
+    # noticed and fixed it.
+    if key == "turntimer":
+        lo, hi, unit = MIN_TURN_TIMER_SECONDS, MAX_TURN_TIMER_SECONDS, "secunde"
+    else:
+        lo, hi, unit = MIN_LOBBY_TIMEOUT_MINUTES, MAX_LOBBY_TIMEOUT_MINUTES, "minute"
+    if not (lo <= value <= hi):
+        await update.message.reply_text(f"Valoarea trebuie să fie între {lo} și {hi} {unit}.")
+        return
+
     chat_config = context.bot_data.setdefault("chat_config", {}).setdefault(chat_id, {})
     if key == "turntimer":
         chat_config["turn_timer"] = value
-        save_chat_config(chat_id, turn_timer=value)
+        await asyncio.to_thread(save_chat_config, chat_id, turn_timer=value)
         await update.message.reply_text(f"⏱️ Timpul pe rundă a fost setat la {value} secunde pentru acest chat (salvat permanent).")
     else:
         chat_config["lobby_timeout"] = value
-        save_chat_config(chat_id, lobby_timeout=value)
+        await asyncio.to_thread(save_chat_config, chat_id, lobby_timeout=value)
         await update.message.reply_text(f"⏱️ Timeout-ul lobby-ului a fost setat la {value} minute pentru acest chat (salvat permanent).")
 
 async def kick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

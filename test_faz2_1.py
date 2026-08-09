@@ -166,6 +166,38 @@ def test_escape_markdown_escapes_reserved_chars_only():
     assert "abc123" in out
 
 
+def test_info_command_uses_single_tilde_strikethrough_for_eliminated_players():
+    """Regression test: MarkdownV2 strikethrough is ~text~ (single tilde), not GitHub-style
+    ~~text~~ -- the doubled form opens and immediately closes two empty strikethrough spans
+    instead of wrapping the name, so eliminated players' names weren't rendering
+    struck-through at all."""
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=0)
+    game.eliminated_players.add(2)
+
+    message = MagicMock()
+    message.reply_text = AsyncMock()
+    update = MagicMock(message=message, effective_chat=MagicMock(id=chat_id))
+
+    run(faz.info_command(update, context))
+
+    sent_text = message.reply_text.call_args.args[0]
+    assert "~P2~" in sent_text
+    assert "~~P2~~" not in sent_text
+
+
+def test_escape_markdown_also_escapes_a_literal_backslash():
+    """Regression test: a literal backslash in content (e.g. a player's display name) must
+    be escaped too -- it's the escape character, so a bare one left unescaped risks
+    swallowing whatever follows it. It also makes _strip_markdown_escapes()'s "remove every
+    backslash" plain-text fallback safe: every backslash reaching it is now guaranteed to be
+    part of an intentional \\X escape pair, not a user's own literal character."""
+    out = faz.escape_markdown("a\\b")
+    assert out == "a\\\\b"
+    # the fallback then degrades gracefully (drops the character) instead of crashing/parsing wrong
+    assert faz._strip_markdown_escapes(out) == "ab"
+
+
 # --------------------------------------------------------------- WordValidator (no network)
 
 def test_word_validator_caches_and_only_hits_api_once_per_word():
@@ -526,6 +558,34 @@ def test_leave_lobby_last_player_cancels_the_game():
     assert run(game_manager.get_game(chat_id)) is None
 
 
+def test_leave_lobby_transfers_host_when_host_leaves_but_others_remain():
+    """Regression test: if the host leaves while other players are still in the lobby,
+    host_id must be handed off to one of them -- otherwise host_id points at nobody in
+    game.players, and both /cancel (checks user_id != host_id) and /info (looks up the
+    host's name with no default) break for the rest of the lobby's life."""
+    game = faz.FazanGame(host_id=1, players=[
+        {'id': 1, 'name': 'Host'}, {'id': 2, 'name': 'Guest'}, {'id': 3, 'name': 'Guest2'},
+    ], player_sequence=[])
+    game_manager = faz.GameManager()
+    chat_id = -555
+    game_manager._games[chat_id] = game
+    context = MagicMock()
+    context.bot_data = {"game_manager": game_manager}
+    context.bot = AsyncMock()
+    context.job_queue = MagicMock()
+    context.job_queue.jobs.return_value = []
+
+    error = run(faz._leave_lobby(context, chat_id, 1, "Host"))
+    assert error is None
+    assert {p['id'] for p in game.players} == {2, 3}
+    assert game.host_id in {2, 3}                     # handed off, not left dangling on 1
+    assert any(p['id'] == game.host_id for p in game.players)  # host_id resolves to a real player
+
+    # and /cancel now works for the new host instead of being permanently stuck
+    cancel_error = run(faz._cancel_lobby(context, chat_id, game.host_id))
+    assert cancel_error is None
+
+
 def make_callback_update(chat_id, user_id, user_name):
     update = MagicMock()
     query = MagicMock()
@@ -644,6 +704,74 @@ def test_handle_word_message_blocks_on_a_three_character_blocking_suffix(tmp_pat
     assert game.penalties.get(1) == "F"
     assert game.last_word is None
     assert game.get_current_player_id() == 1
+
+
+def test_handle_word_message_releases_the_lock_during_the_api_call(tmp_path, monkeypatch):
+    """Regression test: the dexonline API call must not hold the per-chat lock -- otherwise
+    a slow lookup freezes every other action in this chat (timer callbacks, /info, /pas,
+    another player's message) for however long the API takes."""
+    monkeypatch.setattr(faz, "DATABASE_FILE", str(tmp_path / "rankings_test.db"))
+    faz.init_db()  # the accept path calls update_longest_word(), which touches the DB
+
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=0)  # P1's turn
+
+    api_in_flight = asyncio.Event()
+    release_api = asyncio.Event()
+
+    async def slow_is_valid(word):
+        api_in_flight.set()
+        await release_api.wait()
+        return True, word
+
+    validator = MagicMock()
+    validator.is_valid = slow_is_valid
+    context.bot_data["word_validator"] = validator
+
+    update = make_message_update(chat_id, 1, "P1", "salut")
+
+    async def scenario():
+        lock = await gm.get_lock(chat_id)
+        task = asyncio.create_task(faz.handle_word_message(update, context))
+        await api_in_flight.wait()  # handler is now suspended awaiting the (fake) API call
+
+        # If the fix is in place, the lock is free right now -- this must succeed quickly.
+        # If the API call were still holding the lock, this would time out instead.
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=1.0)
+            lock.release()
+            acquired = True
+        except asyncio.TimeoutError:
+            acquired = False
+
+        release_api.set()
+        await task
+        return acquired
+
+    assert run(scenario()) is True
+
+
+def test_handle_word_message_discards_stale_submission_if_turn_changed_during_api_call():
+    """Regression test: if the turn moves on while the dexonline lookup for a submitted
+    word is still in flight (e.g. the per-turn timer fired), the late-arriving word must
+    be discarded once the lookup returns, not applied on top of whatever's happened since."""
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=0)  # P1's turn
+
+    async def is_valid_but_turn_moves_on_meanwhile(word):
+        game.next_turn()  # simulate e.g. the turn timer firing while this call was in flight
+        return True, word
+
+    validator = MagicMock()
+    validator.is_valid = is_valid_but_turn_moves_on_meanwhile
+    context.bot_data["word_validator"] = validator
+
+    update = make_message_update(chat_id, 1, "P1", "salut")
+
+    run(faz.handle_word_message(update, context))
+
+    assert "salut" not in game.used_words     # P1's now-stale word was not applied
+    assert game.get_current_player_id() == 2  # unaffected by the discarded submission
 
 
 def test_handle_word_message_accepts_a_genuinely_new_autocorrected_word(tmp_path, monkeypatch):
@@ -816,6 +944,57 @@ def test_handle_game_win_logs_history_with_the_games_longest_word(tmp_path, monk
     assert logged[0][3] == "bibliotecar"  # longest_word argument
 
 
+def test_handle_game_win_does_not_block_the_event_loop_during_db_write():
+    """Regression test: log_win()/log_game_history() are synchronous sqlite3 calls, so
+    handle_game_win() must run them via asyncio.to_thread -- otherwise a slow disk write
+    freezes the whole bot (every other chat too), not just this one.
+
+    Proven by racing a concurrent task with a shorter sleep against a (fake, slowed-down)
+    log_win(): the concurrent task can only finish DURING handle_game_win's await if the
+    event loop was actually free to run it -- impossible if log_win() were blocking the
+    thread synchronously instead of running off in a worker thread."""
+    import time as _time
+
+    def slow_log_win(chat_id, user_id, username):
+        _time.sleep(0.2)
+
+    orig_log_win = faz.log_win
+    orig_log_game_history = faz.log_game_history
+    faz.log_win = slow_log_win
+    faz.log_game_history = lambda *a, **k: None
+
+    game = faz.FazanGame(host_id=1, players=[{'id': 1, 'name': "P1"}], player_sequence=[1])
+    game_manager = faz.GameManager()
+    chat_id = -55
+    game_manager._games[chat_id] = game
+
+    context = MagicMock()
+    context.bot_data = {"game_manager": game_manager}
+    context.bot = AsyncMock()
+    context.bot.get_chat_member = AsyncMock(side_effect=_fake_get_chat_member([(1, "P1")]))
+    context.job_queue = MagicMock()
+    context.job_queue.jobs.return_value = []
+
+    async def scenario():
+        flag = {"other_task_ran": False}
+
+        async def other_task():
+            await asyncio.sleep(0.05)  # much shorter than log_win's simulated 0.2s
+            flag["other_task_ran"] = True
+
+        task = asyncio.create_task(other_task())
+        await faz.handle_game_win(context, chat_id)
+        result = flag["other_task_ran"]
+        await task  # drain cleanly
+        return result
+
+    try:
+        assert run(scenario()) is True
+    finally:
+        faz.log_win = orig_log_win
+        faz.log_game_history = orig_log_game_history
+
+
 # ------------------------------------------------------------------------- Round 2: admin /kick
 
 def make_reply_update(chat_id, admin_id, target_id, target_name):
@@ -946,6 +1125,30 @@ def test_set_config_command_persists_to_db(tmp_path, monkeypatch):
     assert context.bot_data["chat_config"][-100]["turn_timer"] == 45
     assert faz.load_all_chat_configs()[-100] == {"turn_timer": 45}
     assert "salvat permanent" in message.reply_text.call_args.args[0]
+
+
+def test_set_config_command_rejects_an_absurdly_large_value(tmp_path, monkeypatch):
+    """Regression test: only a lower bound (value > 0) used to be enforced, so
+    "/setconfig turntimer 999999" was accepted outright and would leave a chat's games
+    effectively frozen (a ~278-hour turn timer) until someone noticed and fixed it."""
+    monkeypatch.setattr(faz, "DATABASE_FILE", str(tmp_path / "rankings_test.db"))
+    faz.init_db()
+
+    context = MagicMock()
+    context.bot_data = {}
+    context.bot.get_chat_member = AsyncMock(return_value=MagicMock(status="administrator"))
+    context.args = ["turntimer", "999999"]
+
+    message = MagicMock()
+    message.reply_text = AsyncMock()
+    update = MagicMock(message=message, effective_chat=MagicMock(id=-100), effective_user=MagicMock(id=1))
+
+    run(faz.set_config_command(update, context))
+
+    assert "chat_config" not in context.bot_data or -100 not in context.bot_data.get("chat_config", {})
+    assert faz.load_all_chat_configs().get(-100) is None
+    reply = message.reply_text.call_args.args[0]
+    assert str(faz.MIN_TURN_TIMER_SECONDS) in reply and str(faz.MAX_TURN_TIMER_SECONDS) in reply
 
 
 # ------------------------------------------------------------------------- Round 3: polish
