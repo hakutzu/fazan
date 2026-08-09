@@ -279,8 +279,7 @@ def log_win(chat_id: int, user_id: int, username: str):
                 VALUES (?, ?, ?, 1, 1)
                 ON CONFLICT(chat_id, user_id) DO UPDATE SET
                 username = excluded.username,
-                total_wins = total_wins + 1,
-                games_played = games_played + 1
+                total_wins = total_wins + 1
             ''', (str(chat_id), user_id, username))
             conn.commit()
 

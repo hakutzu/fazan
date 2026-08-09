@@ -295,6 +295,23 @@ def test_log_win_and_get_player_stats_roundtrip(tmp_path, monkeypatch):
     assert stats["win_rate"] == 100.0
 
 
+def test_log_win_does_not_double_count_games_played(tmp_path, monkeypatch):
+    """Regression test: a player who joins (log_game_played) and then wins (log_win)
+    the same game should end up with games_played == 1, not 2. log_win() must only
+    bump total_wins on the ON CONFLICT path -- games_played was already counted at
+    join time."""
+    monkeypatch.setattr(faz, "DATABASE_FILE", str(tmp_path / "rankings_test.db"))
+    faz.init_db()
+
+    faz.log_game_played(chat_id=-100, user_id=42, username="Ana")
+    faz.log_win(chat_id=-100, user_id=42, username="Ana")
+    stats = faz.get_player_stats(user_id=42, chat_id=-100)
+
+    assert stats["total_wins"] == 1
+    assert stats["games_played"] == 1
+    assert stats["win_rate"] == 100.0
+
+
 # ------------------------------------------------------------------------- QoL: chat config
 
 def test_chat_config_defaults_and_per_chat_override():
