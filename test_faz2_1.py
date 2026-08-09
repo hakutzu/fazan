@@ -584,6 +584,61 @@ def test_pas_button_callback_advances_turn_for_current_player():
     assert query.answer.call_args.kwargs.get("show_alert") is False
 
 
+def make_message_update(chat_id, user_id, user_name, text):
+    message = MagicMock()
+    message.text = text
+    return MagicMock(
+        message=message,
+        effective_chat=MagicMock(id=chat_id),
+        effective_user=MagicMock(id=user_id, full_name=user_name),
+    )
+
+
+def test_handle_word_message_catches_duplicate_via_autocorrected_form():
+    """Regression test: dexonline autocorrection means the word actually recorded in
+    used_words (final_word) can differ from a player's raw input (word) -- e.g. "masa"
+    gets corrected to "masă". A second player retyping the same raw text must still be
+    caught as a duplicate, even though "masa" != "masă" as strings."""
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=1)  # P2's turn
+    game.used_words.add("masă")  # already played (in its API-corrected form) earlier
+
+    validator = MagicMock()
+    validator.is_valid = AsyncMock(return_value=(True, "masă"))
+    context.bot_data["word_validator"] = validator
+
+    update = make_message_update(chat_id, 2, "P2", "masa")
+
+    run(faz.handle_word_message(update, context))
+
+    validator.is_valid.assert_awaited_once_with("masa")
+    assert game.penalties.get(2) == "F"             # penalized as a duplicate, not accepted
+    assert game.get_current_player_id() == 1        # turn passed on, P2 did not get to play "masa"
+
+
+def test_handle_word_message_accepts_a_genuinely_new_autocorrected_word(tmp_path, monkeypatch):
+    """Sanity check alongside the regression test above: a word that is NOT already used
+    (even after API correction) must still be accepted normally."""
+    monkeypatch.setattr(faz, "DATABASE_FILE", str(tmp_path / "rankings_test.db"))
+    faz.init_db()  # the accept path calls update_longest_word(), which touches the DB
+
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=1)  # P2's turn
+
+    validator = MagicMock()
+    validator.is_valid = AsyncMock(return_value=(True, "masă"))
+    context.bot_data["word_validator"] = validator
+
+    update = make_message_update(chat_id, 2, "P2", "masa")
+
+    run(faz.handle_word_message(update, context))
+
+    assert "masă" in game.used_words
+    assert game.last_word == "masă"
+    assert game.penalties.get(2, "") == ""           # no penalty -- accepted normally
+    assert game.get_current_player_id() == 1         # turn still passes to the next player
+
+
 # ------------------------------------------------------------------ Round 2: speed & discoverability
 
 def test_word_validator_reuses_a_single_httpx_client():

@@ -1062,11 +1062,6 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         word = text.lower()
 
-        if word in game.used_words:
-            note = f"❌ Cuvântul '{escape_markdown(word)}' a fost deja folosit\\!"
-            await handle_penalty(context, chat_id, user_id, prefix_note=note)
-            return
-
         required_prefix = game.get_required_prefix()
         if required_prefix and not word.startswith(required_prefix):
             note = f"❌ Cuvântul trebuie să înceapă cu `{required_prefix.upper()}`\\!"
@@ -1084,8 +1079,18 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             # FIX: Do not penalize for an invalid word.
             return
 
-        await cancel_all_jobs_for_chat(context, chat_id)
+        # Checked against the API-corrected spelling, not the raw input: used_words is
+        # populated with final_word below, and dexonline autocorrection means a second
+        # player retyping the same raw text (e.g. "masa") that the API corrects to the
+        # same already-used word (e.g. "masă") must be caught as a duplicate too --
+        # checking raw `word` here let that slip through.
         final_word = corrected_word if corrected_word else word
+        if final_word in game.used_words:
+            note = f"❌ Cuvântul '{escape_markdown(final_word)}' a fost deja folosit\\!"
+            await handle_penalty(context, chat_id, user_id, prefix_note=note)
+            return
+
+        await cancel_all_jobs_for_chat(context, chat_id)
 
         word_suffix = final_word[-2:] if len(final_word) >= 2 else ""
         if word_suffix in BLOCKING_SUFFIXES:
