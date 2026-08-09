@@ -1092,8 +1092,17 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         await cancel_all_jobs_for_chat(context, chat_id)
 
-        word_suffix = final_word[-2:] if len(final_word) >= 2 else ""
-        if word_suffix in BLOCKING_SUFFIXES:
+        # BLOCKING_SUFFIXES mixes 2- and 3-character endings ('ct' alongside 'nct'), so a
+        # plain final_word[-2:] check can never match the four 3-character entries -- check
+        # the longer suffix first, since a match there is more specific.
+        word_suffix_2 = final_word[-2:] if len(final_word) >= 2 else ""
+        word_suffix_3 = final_word[-3:] if len(final_word) >= 3 else ""
+        blocking_suffix = (
+            word_suffix_3 if word_suffix_3 in BLOCKING_SUFFIXES
+            else word_suffix_2 if word_suffix_2 in BLOCKING_SUFFIXES
+            else None
+        )
+        if blocking_suffix:
             game.used_words.add(final_word)
             game.last_word = final_word
             game.record_word(final_word)
@@ -1101,7 +1110,7 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
             note = (
                 f"✅ '{escape_markdown(final_word)}' \\- Cuvânt acceptat\\!\n"
-                f"⚠️ Terminarea '{word_suffix.upper()}' este blocantă\\!"
+                f"⚠️ Terminarea '{blocking_suffix.upper()}' este blocantă\\!"
             )
             game.next_turn()
             next_player_id = game.get_current_player_id()

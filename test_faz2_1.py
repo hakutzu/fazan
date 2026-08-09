@@ -616,6 +616,36 @@ def test_handle_word_message_catches_duplicate_via_autocorrected_form():
     assert game.get_current_player_id() == 1        # turn passed on, P2 did not get to play "masa"
 
 
+def test_handle_word_message_blocks_on_a_three_character_blocking_suffix(tmp_path, monkeypatch):
+    """Regression test: BLOCKING_SUFFIXES mixes 2- and 3-character endings (e.g. 'ngh'),
+    but the old code only ever checked final_word[-2:], so the four 3-character entries
+    ('nct', 'ncs', 'ndv', 'ngh') could never match. "xyngh" ends in the blocking 'ngh',
+    but its last two letters ('gh') are NOT separately in BLOCKING_SUFFIXES -- so this
+    only passes once the 3-character check is in place."""
+    assert "gh" not in faz.BLOCKING_SUFFIXES and "ngh" in faz.BLOCKING_SUFFIXES
+
+    monkeypatch.setattr(faz, "DATABASE_FILE", str(tmp_path / "rankings_test.db"))
+    faz.init_db()
+
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=1)  # P2's turn
+
+    validator = MagicMock()
+    validator.is_valid = AsyncMock(return_value=(True, "xyngh"))  # accepted as-is, no correction
+    context.bot_data["word_validator"] = validator
+
+    update = make_message_update(chat_id, 2, "P2", "xyngh")
+
+    run(faz.handle_word_message(update, context))
+
+    assert "xyngh" in game.used_words           # P2's word was still accepted
+    # a blocking ending has no valid continuation, so it auto-penalizes whoever's turn
+    # comes next (P1, wrapping around in this 2-player game) and resets the prefix chain
+    assert game.penalties.get(1) == "F"
+    assert game.last_word is None
+    assert game.get_current_player_id() == 1
+
+
 def test_handle_word_message_accepts_a_genuinely_new_autocorrected_word(tmp_path, monkeypatch):
     """Sanity check alongside the regression test above: a word that is NOT already used
     (even after API correction) must still be accepted normally."""
