@@ -152,7 +152,15 @@ class WordValidator:
     # fresh TLS handshake) on every single word check -- this ran on every turn of every game.
     # See https://www.python-httpx.org/async/ -- reusing one long-lived client is the documented
     # best practice for connection pooling.
-    client: httpx.AsyncClient = field(default_factory=lambda: httpx.AsyncClient(timeout=10.0))
+    #
+    # follow_redirects=True matters here specifically: dexonline resolves some non-diacritic /
+    # inflected forms via a bare HTTP 301 (e.g. /definitie/parinti/json -> .../p%C4%83rinte/json)
+    # rather than via the JSON "fullTextSearch" suggestion field below. httpx does NOT follow
+    # redirects by default. Without this, raise_for_status() actually raises on that bare 301
+    # (confirmed against the live API) -- and since HTTPStatusError isn't a TransportError, it
+    # skipped the retry path entirely and fell straight to "invalid", wrongly rejecting real
+    # Romanian words a player typed without diacritics.
+    client: httpx.AsyncClient = field(default_factory=lambda: httpx.AsyncClient(timeout=10.0, follow_redirects=True))
 
     async def is_valid(self, word: str) -> Tuple[bool, Optional[str]]:
         word = word.lower()
@@ -187,7 +195,13 @@ class WordValidator:
                 data = response.json()
                 if data.get("definitions"):
                     logger.info(f"Validated '{word}' as a real word via API.")
-                    return True, word
+                    # Prefer dexonline's own canonical spelling (data["word"]) over the raw
+                    # input: when a redirect was followed above, "word" is still whatever the
+                    # player typed, but the confirmed-valid entry may be a different inflected
+                    # form (e.g. "parinti" redirects to, and is only actually confirmed valid
+                    # as, "părinte") -- storing the raw text would put a not-actually-verified
+                    # spelling into used_words / last_word.
+                    return True, data.get("word", word)
                 if data.get("fullTextSearch") and data["fullTextSearch"].get("results"):
                     suggestion = data["fullTextSearch"]["results"][0].get("word")
                     if suggestion:
@@ -197,7 +211,7 @@ class WordValidator:
                         suggestion_data = suggestion_response.json()
                         if suggestion_data.get("definitions"):
                             logger.info(f"Suggestion '{suggestion}' is valid. Accepting it in place of '{word}'.")
-                            return True, suggestion
+                            return True, suggestion_data.get("word", suggestion)
                 logger.info(f"Validated '{word}' as NOT a real word via API.")
                 return False, None  # a real, definitive answer -- don't retry this
             except httpx.TransportError as e:

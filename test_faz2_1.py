@@ -1231,6 +1231,60 @@ def test_cancel_command_sends_confirmation_on_success():
 
 # ---------------------------------------------------------- Round 4: dexonline retry-on-timeout
 
+def test_word_validator_client_follows_redirects():
+    """Regression test: dexonline resolves some non-diacritic/inflected forms via a bare HTTP
+    301 (e.g. /definitie/parinti/json -> .../p%C4%83rinte/json) rather than the JSON
+    "fullTextSearch" field. httpx does NOT follow redirects by default -- without
+    follow_redirects=True, raise_for_status() actually raises on that bare 301 (confirmed
+    against the live API), and since HTTPStatusError isn't a TransportError it skipped the
+    retry path and fell straight to "invalid", wrongly rejecting a real word."""
+    validator = faz.WordValidator()
+    assert validator.client.follow_redirects is True
+
+
+def test_check_api_prefers_the_apis_canonical_spelling_over_raw_input():
+    """Regression test: once redirects are followed, the confirmed-valid entry may be a
+    different inflected form than what was typed (e.g. "parinti" is only actually confirmed
+    valid, after the redirect, as "părinte") -- dexonline's own "word" field in the response
+    reflects that, and _check_api must prefer it over blindly echoing back the raw input."""
+    validator = faz.WordValidator()
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"word": "părinte", "definitions": ["some definition"]}
+
+    async def fake_get(url):
+        return FakeResponse()
+
+    validator.client.get = fake_get
+    result = run(validator._check_api("parinti"))
+
+    assert result == (True, "părinte")
+
+
+def test_check_api_falls_back_to_raw_input_when_response_has_no_word_field():
+    """Sanity check alongside the regression test above: a response with no "word" field
+    (as dexonline's real responses looked like before this was checked) must still fall back
+    to the raw input instead of returning None."""
+    validator = faz.WordValidator()
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"definitions": ["some definition"]}  # no "word" key
+
+    async def fake_get(url):
+        return FakeResponse()
+
+    validator.client.get = fake_get
+    result = run(validator._check_api("masa"))
+
+    assert result == (True, "masa")
+
+
 def test_check_api_retries_once_on_transient_timeout_then_succeeds():
     """A one-off network blip shouldn't wrongly reject a genuinely valid word."""
     import httpx as _httpx
