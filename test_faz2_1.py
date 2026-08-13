@@ -797,6 +797,39 @@ def test_handle_word_message_accepts_a_genuinely_new_autocorrected_word(tmp_path
     assert game.get_current_player_id() == 1         # turn still passes to the next player
 
 
+def test_fold_diacritics_maps_to_plain_latin_letters():
+    assert faz.fold_diacritics("tăcut") == "tacut"
+    assert faz.fold_diacritics("ȘTIȚI") == "STITI"
+    assert faz.fold_diacritics("obișnuit") == "obisnuit"
+    assert faz.fold_diacritics("salut") == "salut"  # no diacritics: unchanged
+
+
+def test_handle_word_message_accepts_prefix_typed_without_diacritics(tmp_path, monkeypatch):
+    """Regression test: not everyone can type ă/â/î/ș/ț on their phone/keyboard. A player
+    typing "tacut" against a required prefix of "tă" (from a last_word like "elită") must
+    reach the dexonline lookup -- not get penalized at the plain-string prefix gate before
+    the lookup (which does its own, much stronger, autocorrection) ever runs."""
+    monkeypatch.setattr(faz, "DATABASE_FILE", str(tmp_path / "rankings_test.db"))
+    faz.init_db()
+
+    players = make_players("P1", "P2")
+    game, gm, context, chat_id = make_game_and_context(players, current_index=0)  # P1's turn
+    game.last_word = "elită"  # required prefix is "tă"
+
+    validator = MagicMock()
+    validator.is_valid = AsyncMock(return_value=(True, "tăcut"))
+    context.bot_data["word_validator"] = validator
+
+    update = make_message_update(chat_id, 1, "P1", "tacut")
+
+    run(faz.handle_word_message(update, context))
+
+    validator.is_valid.assert_awaited_once_with("tacut")   # reached the lookup at all
+    assert game.penalties.get(1, "") == ""                 # no prefix-mismatch penalty
+    assert "tăcut" in game.used_words
+    assert game.get_current_player_id() == 2               # turn passed on normally
+
+
 # ------------------------------------------------------------------ Round 2: speed & discoverability
 
 def test_word_validator_reuses_a_single_httpx_client():

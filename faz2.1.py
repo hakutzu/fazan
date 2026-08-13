@@ -122,6 +122,20 @@ def normalize_romanian(text: str) -> str:
     return text.translate(_CEDILLA_TO_COMMA_BELOW)
 
 # --- Word Input Validator ---
+_DIACRITIC_FOLD = str.maketrans({
+    'ă': 'a', 'â': 'a', 'î': 'i', 'ș': 's', 'ț': 't',
+    'Ă': 'A', 'Â': 'A', 'Î': 'I', 'Ș': 'S', 'Ț': 'T',
+})
+
+def fold_diacritics(text: str) -> str:
+    """Fold ă/â/î/ș/ț to their plain-Latin base letters, for the required-prefix check only.
+    Not everyone can type diacritics on their phone/keyboard, so a player who types the right
+    word but plain "tacut" instead of "tăcut" must not get penalized at the prefix gate for a
+    mismatch that's diacritics-only. The dexonline lookup right after already does its own
+    (much stronger) autocorrection for the full word -- this just gets them past this earlier,
+    plain-string prefix comparison so that lookup actually gets a chance to run."""
+    return text.translate(_DIACRITIC_FOLD)
+
 def is_valid_word_input(text: str) -> bool:
     """Check if the input is a single valid word (only Romanian letters, no emojis, numbers, or multiple words)."""
     if not text or not text.strip():
@@ -1104,7 +1118,7 @@ async def handle_word_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
 
         required_prefix = game.get_required_prefix()
-        if required_prefix and not word.startswith(required_prefix):
+        if required_prefix and not fold_diacritics(word).startswith(fold_diacritics(required_prefix)):
             note = f"❌ Cuvântul trebuie să înceapă cu `{required_prefix.upper()}`\\!"
             await handle_penalty(context, chat_id, user_id, prefix_note=note)
             return
